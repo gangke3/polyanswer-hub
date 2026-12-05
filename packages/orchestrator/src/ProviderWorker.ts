@@ -178,6 +178,17 @@ export class ProviderWorker {
       return false;
     }
 
+    // 这些是"瞬时 / 可恢复"的失败：发送未触发、输入框没找到、提取为空等。
+    // 刷新页面后重发通常能解决（尤其 Gemini 发送按钮点击未生效的情况）。
+    if (
+      normalized.includes("submit") ||
+      normalized.includes("not start") ||
+      normalized.includes("not found") ||
+      normalized.includes("empty")
+    ) {
+      return true;
+    }
+
     // 所有平台的其他错误均可刷新重试
     return true;
   }
