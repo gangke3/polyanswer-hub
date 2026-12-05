@@ -5,6 +5,7 @@ import { AbstractProviderAdapter } from "../base/AbstractProviderAdapter.js";
 import type { ProviderContext } from "../base/ProviderContext.js";
 import { normalizeAnswerText } from "../shared/extraction.js";
 import { sleep } from "../shared/timing.js";
+import { waitForStreamToSettle } from "../shared/answerStream.js";
 import { geminiSelectors } from "./selectors.js";
 
 export class GeminiProvider extends AbstractProviderAdapter {
@@ -29,9 +30,6 @@ export class GeminiProvider extends AbstractProviderAdapter {
     ".markdown",
     ".model-response"
   ];
-
-  private readonly quietPeriodMs = 1000;   // 原 12000ms → 2500ms → 1000ms
-  private readonly finalDomSettleMs = 200;  // 原 2500ms → 800ms → 200ms
 
   constructor() {
     super("gemini", "Gemini", "https://gemini.google.com/", "https://gemini.google.com/");
@@ -87,91 +85,47 @@ export class GeminiProvider extends AbstractProviderAdapter {
     const deadline = Date.now() + ctx.timeoutMs;
     const storedBaseline = this.pendingBaselines.get(ctx.taskId);
     const currentBaseline = storedBaseline ?? (await this.readLatestAnswerState(ctx));
-    let previousText = "";
-    let lastChangeAt = Date.now();
-    let sawFreshAnswer = !currentBaseline.answerText;
     let loopCount = 0;
 
     try {
-      while (Date.now() < deadline) {
-        loopCount += 1;
-        const latestAnswer = await this.readLatestAnswerState(ctx);
-        const latestText = latestAnswer.answerText;
+      // 第一阶段：等「新答案真正开始出现」（容器数量增加或文本变化）。
+      // 旧实现里 sawFreshAnswer 的判定依赖 isStillGenerating=false，但 Gemini 正文
+      // 出现前常先有较长 loading，会读到旧答案并提前完成 → 截断。
+      // currentBaseline 为空时（首次对话）直接进入稳定等待阶段。
+      if (currentBaseline.answerText) {
+        while (Date.now() < deadline) {
+          loopCount += 1;
+          const latestAnswer = await this.readLatestAnswerState(ctx);
 
-        if (!latestText) {
-          // login 检查仅在内容为空时执行，且每 4 次一次
-          if (loopCount % 4 === 1 && await this.isLoginRequired(ctx)) {
-            throw new Error("Gemini requires login before it can return an answer");
-          }
-
-          await sleep(200);
-          continue;
-        }
-
-        if (!sawFreshAnswer) {
-          const hasNewAnswerNode = latestAnswer.answerCount > currentBaseline.answerCount;
-          const hasChangedAnswerText = latestText !== currentBaseline.answerText;
-
-          if (!hasNewAnswerNode && !hasChangedAnswerText) {
-            await sleep(200);
+          if (!latestAnswer.answerText) {
+            if (loopCount % 4 === 1 && await this.isLoginRequired(ctx)) {
+              throw new Error("Gemini requires login before it can return an answer");
+            }
+            await sleep(250);
             continue;
           }
 
-          sawFreshAnswer = true;
-          previousText = latestText;
-          lastChangeAt = Date.now();
-        }
-
-        if (await this.isStillGenerating(ctx)) {
-          if (latestText !== previousText) {
-            previousText = latestText;
-            lastChangeAt = Date.now();
+          const hasNewAnswerNode = latestAnswer.answerCount > currentBaseline.answerCount;
+          const hasChangedAnswerText = latestAnswer.answerText !== currentBaseline.answerText;
+          if (hasNewAnswerNode || hasChangedAnswerText) {
+            break;
           }
-          await sleep(200);
-          continue;
+          await sleep(250);
         }
-
-        if (latestText !== previousText) {
-          previousText = latestText;
-          lastChangeAt = Date.now();
-        }
-
-        if (Date.now() - lastChangeAt >= this.quietPeriodMs) {
-          await sleep(this.finalDomSettleMs);
-          // ---- 完成后二次读取：等待额外 500ms 后重新获取答案 ----
-          await sleep(500);
-          const recheckAnswer = await this.readLatestAnswerState(ctx);
-          if (recheckAnswer.answerText && recheckAnswer.answerText !== previousText) {
-            previousText = recheckAnswer.answerText;
-            lastChangeAt = Date.now();
-            // 继续等待直到再次稳定
-            while (Date.now() < deadline) {
-              await sleep(200);
-              const nextAnswer = await this.readLatestAnswerState(ctx);
-              if (nextAnswer.answerText !== previousText) {
-                previousText = nextAnswer.answerText;
-                lastChangeAt = Date.now();
-              }
-              if (await this.isStillGenerating(ctx)) {
-                await sleep(200);
-                continue;
-              }
-              if (Date.now() - lastChangeAt >= this.quietPeriodMs) {
-                await sleep(this.finalDomSettleMs);
-                return;
-              }
-            }
-          }
-          return;
-        }
-
-        await sleep(200);
       }
+
+      const remainingMs = Math.max(5000, deadline - Date.now());
+      await waitForStreamToSettle({
+        readText: () => this.readLatestAnswerText(ctx),
+        isGenerating: () => this.isStillGenerating(ctx),
+        maxWaitMs: remainingMs,
+        pollIntervalMs: 350,
+        requiredStableReads: 6,
+        finalSettleMs: 700
+      });
     } finally {
       this.pendingBaselines.delete(ctx.taskId);
     }
-
-    throw new Error("Timed out while waiting for Gemini answer completion");
   }
 
   async extractAnswer(ctx: ProviderContext, prompt: string): Promise<ProviderAnswer> {
@@ -245,6 +199,11 @@ export class GeminiProvider extends AbstractProviderAdapter {
     return results.some(Boolean);
   }
 
+  /**
+   * 等待「可点击且未禁用」的发送按钮。
+   * 旧版只过滤 aria-disabled='true'，但 Gemini 新版发送按钮有时用 `disabled` 属性
+   * 或 `pointer-events:none` 表示不可点 → 会被误判为可点，点击后无反应。
+   */
   private async waitForReadySendButton(ctx: ProviderContext): Promise<Locator | undefined> {
     const session = this.getSession(ctx);
     const deadline = Date.now() + 5000;
@@ -255,8 +214,12 @@ export class GeminiProvider extends AbstractProviderAdapter {
       if (sendButton) {
         const ariaDisabled = await sendButton.getAttribute("aria-disabled").catch(() => null);
         const disabled = await sendButton.isDisabled().catch(() => false);
+        const pointerEventsNone = await sendButton.evaluate((el) => {
+          const style = window.getComputedStyle(el as HTMLElement);
+          return style.pointerEvents === "none";
+        }).catch(() => false);
 
-        if (!disabled && ariaDisabled !== "true") {
+        if (!disabled && ariaDisabled !== "true" && !pointerEventsNone) {
           return sendButton;
         }
       }
@@ -285,8 +248,24 @@ export class GeminiProvider extends AbstractProviderAdapter {
     return false;
   }
 
+  /**
+   * 发送 prompt 并做「发送确认」。
+   *
+   * 旧实现用 promptStillInInput 判断是否发出，但 Gemini 输入框是 contenteditable，
+   * inputValue() 对 contenteditable 永远返回空 → 误判"已发出"，于是 ask 返回成功，
+   * 但 prompt 实际还留在输入框里，waitForAnswerComplete 拿不到新答案（用户报告的现象）。
+   *
+   * 新的发送成功判据（任一即可）：
+   *   1. 输入框内容被清空 / 大幅缩短（Gemini 发送后会自动清空输入框，最可靠）；
+   *   2. 答案容器数量增加（出现新的 model-response）；
+   *   3. 页面出现生成中指示器（loading / Stop 按钮）。
+   */
   private async submitPrompt(ctx: ProviderContext, input: Locator, prompt: string): Promise<boolean> {
     const session = this.getSession(ctx);
+    const baseline = this.pendingBaselines.get(ctx.taskId) ?? (await this.readLatestAnswerState(ctx));
+    const promptLen = normalizeAnswerText(prompt).length;
+    const submitDeadline = Date.now() + 15000;
+
     const sendButton = await this.waitForReadySendButton(ctx);
     const attempts: Array<() => Promise<void>> = [];
 
@@ -304,12 +283,10 @@ export class GeminiProvider extends AbstractProviderAdapter {
       );
     }
 
+    // Enter：Gemini 桌面网页默认 Enter 即发送，Ctrl+Enter 反而不发，所以只用 Enter
     attempts.push(
       async () => {
         await input.press("Enter");
-      },
-      async () => {
-        await input.press(process.platform === "darwin" ? "Meta+Enter" : "Control+Enter");
       },
       async () => {
         await session.page.keyboard.press("Enter");
@@ -317,20 +294,46 @@ export class GeminiProvider extends AbstractProviderAdapter {
     );
 
     for (const attempt of attempts) {
+      if (Date.now() > submitDeadline) break;
       await attempt().catch(() => undefined);
-      await sleep(1200);
 
-      if (!(await this.promptStillInInput(input, prompt))) {
-        return true;
-      }
+      // 短轮询窗口内检查发送确认信号（最多 ~3.6s）
+      const checkDeadline = Date.now() + 3600;
+      while (Date.now() < checkDeadline) {
+        await sleep(150);
 
-      const latestText = await this.readLatestAnswerText(ctx);
-      if (latestText && latestText !== prompt && !latestText.includes(prompt)) {
-        return true;
+        // 信号 1：输入框被清空 / 大幅缩短
+        if (await this.inputClearedAfterSend(input, promptLen)) {
+          return true;
+        }
+
+        // 信号 2：答案容器数量增加
+        const latest = await this.readLatestAnswerState(ctx);
+        if (latest.answerCount > baseline.answerCount) {
+          return true;
+        }
+
+        // 信号 3：出现生成中指示器
+        if (await this.isStillGenerating(ctx)) {
+          return true;
+        }
       }
     }
 
     return false;
+  }
+
+  /**
+   * 判断输入框内容是否在发送后被清空 / 大幅缩短。
+   * Gemini 发送成功后会自动清空 contenteditable 输入框，这是最可靠的发送确认信号。
+   */
+  private async inputClearedAfterSend(input: Locator, promptLen: number): Promise<boolean> {
+    const text = normalizeAnswerText(await input.innerText().catch(() => ""));
+    if (!text) {
+      return true;
+    }
+    // 发送后输入框内容应远短于 prompt（只剩占位符 / 已清空）
+    return text.length < Math.max(5, promptLen * 0.2);
   }
 
   private async resolvePromptInput(input: Locator): Promise<Locator> {
@@ -367,14 +370,6 @@ export class GeminiProvider extends AbstractProviderAdapter {
       target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
       target.dispatchEvent(new Event("change", { bubbles: true }));
     }, prompt);
-  }
-
-  private async promptStillInInput(input: Locator, prompt: string): Promise<boolean> {
-    const inputText = normalizeAnswerText(await input.innerText().catch(() => ""));
-    const inputValue = normalizeAnswerText(await input.inputValue().catch(() => ""));
-    const normalizedPrompt = normalizeAnswerText(prompt);
-
-    return inputText.includes(normalizedPrompt) || inputValue.includes(normalizedPrompt);
   }
 
   private async isLoginRequired(ctx: ProviderContext): Promise<boolean> {

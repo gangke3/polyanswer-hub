@@ -8,21 +8,21 @@ import { AbstractProviderAdapter } from "../base/AbstractProviderAdapter.js";
 import type { ProviderContext } from "../base/ProviderContext.js";
 import { normalizeAnswerText } from "../shared/extraction.js";
 import { sleep } from "../shared/timing.js";
+import { waitForStreamToSettle } from "../shared/answerStream.js";
 import { grokSelectors } from "./selectors.js";
 
 export class GrokProvider extends AbstractProviderAdapter {
+  // 收紧过的答案选择器：只保留会命中主会话区的容器，
+  // 避免 last() 取到侧栏 / 推荐区 / 引用框。
   private readonly preferredAnswerSelectors = [
-    ".markdown-content",
+    "[data-testid*='conversation-turn'] [class*='message-content']",
+    "[data-testid*='conversation-turn'] .markdown-content",
+    "[data-testid*='message']",
     ".message-bubble",
-    "[class*='markdown']",
-    "[class*='response']",
+    ".markdown-content",
     "[class*='message-content']",
-    "[class*='assistant']",
-    ".prose"
+    "[class*='markdown']"
   ];
-
-  private readonly quietPeriodMs = 800;    // 原 8000ms → 2000ms → 800ms
-  private readonly finalDomSettleMs = 200;  // 原 1500ms → 500ms → 200ms
 
   constructor() {
     super("grok", "Grok", "https://grok.com/", "https://grok.com/");
@@ -39,7 +39,6 @@ export class GrokProvider extends AbstractProviderAdapter {
 
     const currentUrl = session.page.url();
 
-    // Redirected to login or auth page
     if (currentUrl.includes("/login") || currentUrl.includes("/auth") || currentUrl.includes("accounts.")) {
       return false;
     }
@@ -98,81 +97,38 @@ export class GrokProvider extends AbstractProviderAdapter {
     const session = this.getSession(ctx);
     const deadline = Date.now() + ctx.timeoutMs;
     const baselineText = await this.readLatestAnswerText(ctx);
-    let previousText = "";
-    let lastChangeAt = Date.now();
-    let sawFreshAnswer = !baselineText;
     let loopCount = 0;
 
-    while (Date.now() < deadline) {
-      loopCount += 1;
-
-      // login 检查改为低频（每 6 次一次），避免每次都做昂贵的 body.innerText()
-      if (loopCount % 6 === 1) {
-        const currentUrl = session.page.url();
-        const bodyText = await session.page.locator("body").innerText().catch(() => "");
-        if (this.isLoginRequired(currentUrl, bodyText)) {
-          throw new Error("Grok requires login before it can return an answer");
-        }
-      }
-
-      const latestText = await this.readLatestAnswerText(ctx);
-      if (!latestText) {
-        await sleep(200);
-        continue;
-      }
-
-      if (!sawFreshAnswer) {
-        if (latestText === baselineText) {
-          await sleep(200);
-          continue;
-        }
-
-        sawFreshAnswer = true;
-      }
-
-      if (latestText !== previousText) {
-        previousText = latestText;
-        lastChangeAt = Date.now();
-      }
-
-      if (await this.isStillGenerating(ctx)) {
-        await sleep(200);
-        continue;
-      }
-
-      if (Date.now() - lastChangeAt >= this.quietPeriodMs) {
-        await sleep(this.finalDomSettleMs);
-        // ---- 完成后二次读取：等待额外 500ms 后重新获取答案 ----
-        await sleep(500);
-        const recheckText = await this.readLatestAnswerText(ctx);
-        if (recheckText && recheckText !== previousText) {
-          previousText = recheckText;
-          lastChangeAt = Date.now();
-          // 继续等待直到再次稳定
-          while (Date.now() < deadline) {
-            await sleep(200);
-            const nextText = await this.readLatestAnswerText(ctx);
-            if (nextText !== previousText) {
-              previousText = nextText;
-              lastChangeAt = Date.now();
-            }
-            if (await this.isStillGenerating(ctx)) {
-              await sleep(200);
-              continue;
-            }
-            if (Date.now() - lastChangeAt >= this.quietPeriodMs) {
-              await sleep(this.finalDomSettleMs);
-              return;
-            }
+    // 先等「新答案真正开始出现」（容器文本变化），避免读到上一次会话残留。
+    // baselineText 为空时（首次对话）直接进入稳定等待阶段。
+    if (baselineText) {
+      while (Date.now() < deadline) {
+        loopCount += 1;
+        if (loopCount % 6 === 1) {
+          const currentUrl = session.page.url();
+          const bodyText = await session.page.locator("body").innerText().catch(() => "");
+          if (this.isLoginRequired(currentUrl, bodyText)) {
+            throw new Error("Grok requires login before it can return an answer");
           }
         }
-        return;
-      }
 
-      await sleep(200);
+        const latestText = await this.readLatestAnswerText(ctx);
+        if (latestText && latestText !== baselineText) {
+          break;
+        }
+        await sleep(250);
+      }
     }
 
-    throw new Error("Timed out while waiting for Grok answer completion");
+    const remainingMs = Math.max(5000, deadline - Date.now());
+    await waitForStreamToSettle({
+      readText: () => this.readLatestAnswerText(ctx),
+      isGenerating: () => this.isStillGenerating(ctx),
+      maxWaitMs: remainingMs,
+      pollIntervalMs: 350,
+      requiredStableReads: 6,
+      finalSettleMs: 700
+    });
   }
 
   async extractAnswer(ctx: ProviderContext, prompt: string): Promise<ProviderAnswer> {
@@ -196,9 +152,55 @@ export class GrokProvider extends AbstractProviderAdapter {
     };
   }
 
+  /**
+   * 读取最新一条 AI 回答文本。
+   *
+   * 优先在主会话区（[data-testid*='conversation-turn'] / .message-bubble）里查找，
+   * 取**最后一个**且文本非空、非纯 UI 的元素。用 evaluateAll 一次取回所有候选的文本，
+   * 避免 last() 落到侧栏 / 引用框上（这是旧版"答案不完整"的主因之一）。
+   */
   private async readLatestAnswerText(ctx: ProviderContext): Promise<string> {
     const session = this.getSession(ctx);
 
+    // 1) 优先用 evaluateAll 从主会话区收集候选文本，按 DOM 顺序取最后一个非 UI 的
+    const mainAreaText = await session.page
+      .evaluate((selectors: string[]) => {
+        const uiOnlyTokens = new Set([
+          "Copy", "Retry", "Share", "Edit",
+          "Good response", "Bad response",
+          "Regenerate", "Like", "Dislike"
+        ]);
+        const collected: string[] = [];
+        for (const selector of selectors) {
+          const elements = document.querySelectorAll(selector);
+          elements.forEach((el) => {
+            const text = (el as HTMLElement).innerText ?? "";
+            if (text && text.trim().length > 0) {
+              collected.push(text);
+            }
+          });
+        }
+        // 取最长的几条里挑最后一个非纯 UI 的
+        const candidates = collected
+          .filter((t) => t.trim().length > 0)
+          .sort((a, b) => b.length - a.length)
+          .slice(0, 6);
+        for (const text of candidates) {
+          const trimmed = text.trim();
+          if (trimmed.length < 12) continue;
+          // 纯 UI 行（仅含按钮文字）
+          if (uiOnlyTokens.has(trimmed)) continue;
+          return text;
+        }
+        return "";
+      }, this.preferredAnswerSelectors)
+      .catch(() => "");
+
+    if (mainAreaText) {
+      return this.cleanAnswerText(normalizeAnswerText(mainAreaText));
+    }
+
+    // 2) 回退：逐选择器 .last()，过滤 UI
     for (const selector of this.preferredAnswerSelectors) {
       const locator = session.page.locator(selector);
       const count = await locator.count().catch(() => 0);
@@ -225,6 +227,7 @@ export class GrokProvider extends AbstractProviderAdapter {
     const generatingSelectors = [
       "button[aria-label*='Stop']",
       "button[aria-label*='stop']",
+      "button[aria-label*='停止']",
       "button:has-text('Stop')",
       "button:has-text('停止')",
       "[class*='loading']",

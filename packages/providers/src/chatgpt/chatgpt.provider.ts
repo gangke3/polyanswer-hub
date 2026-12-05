@@ -6,6 +6,7 @@ import {
 import { createId, nowIso } from "@multi-ai/shared";
 import { normalizeAnswerText } from "../shared/extraction.js";
 import { sleep } from "../shared/timing.js";
+import { waitForStreamToSettle } from "../shared/answerStream.js";
 import { AbstractProviderAdapter } from "../base/AbstractProviderAdapter.js";
 import type { ProviderContext } from "../base/ProviderContext.js";
 import { chatgptSelectors } from "./selectors.js";
@@ -150,91 +151,62 @@ export class ChatGPTProvider extends AbstractProviderAdapter {
   async waitForAnswerComplete(ctx: ProviderContext): Promise<void> {
     const session = this.getSession(ctx);
     const deadline = Date.now() + ctx.timeoutMs;
-    let stableIterations = 0;
-    let previousText = "";
+
+    const baselineText = await this.readLatestAnswerText(ctx);
     let loopCount = 0;
 
-    while (Date.now() < deadline) {
-      loopCount += 1;
+    // 第一阶段：等「新答案真正开始出现」（容器文本相对基线变化），
+    // 避免读到上一次会话残留的旧答案并把它当完成。原版只 count>0 就开始
+    // 计稳定，首轮对话之外的会话里会把历史最后一条答案当"完成"。
+    // baselineText 为空时（首次对话）直接进入稳定等待阶段。
+    if (baselineText) {
+      while (Date.now() < deadline) {
+        loopCount += 1;
 
-      // login 检查改为低频
-      if (loopCount % 6 === 1) {
-        const bodyText = await session.page.locator("body").innerText().catch(() => "");
-        if (bodyText.includes("登录以获取基于已保存聊天的回答") || bodyText.includes("免费注册")) {
-          throw new Error("ChatGPT requires login before it can return an answer");
-        }
-      }
-
-      const answers = session.page.locator(chatgptSelectors.answerContainerCandidates.join(", "));
-      const count = await answers.count().catch(() => 0);
-      if (count === 0) {
-        await sleep(300);
-        continue;
-      }
-
-      const latest = answers.nth(count - 1);
-      const latestText = normalizeAnswerText(await latest.innerText().catch(() => ""));
-      if (!latestText) {
-        await sleep(300);
-        continue;
-      }
-
-      // 并发获取 DOM 状态，减少 IPC
-      const [isTypingIndicatorVisible, isStreaming] = await Promise.all([
-        session.page.locator("[data-testid='typing-animation'], .result-thinking, .animate-pulse").first().isVisible().catch(() => false),
-        session.page.locator("button[aria-label*='Stop'], button:has-text('Stop')").first().isVisible().catch(() => false)
-      ]);
-
-      if (latestText === previousText) {
-        stableIterations += 1;
-      } else {
-        previousText = latestText;
-        stableIterations = 0;
-      }
-
-      if (!isStreaming && !isTypingIndicatorVisible && stableIterations >= 2) {
-        // ---- 完成后二次读取：等待额外 500ms 后重新获取答案 ----
-        await sleep(500);
-        const finalAnswers = session.page.locator(chatgptSelectors.answerContainerCandidates.join(", "));
-        const finalCount = await finalAnswers.count().catch(() => 0);
-        if (finalCount > 0) {
-          const finalText = normalizeAnswerText(
-            await finalAnswers.nth(finalCount - 1).innerText().catch(() => "")
-          );
-          if (finalText && finalText !== previousText) {
-            // 内容仍在变化，继续等待直到再次稳定
-            previousText = finalText;
-            stableIterations = 0;
-            while (Date.now() < deadline) {
-              await sleep(300);
-              const [stillTyping, stillStreaming] = await Promise.all([
-                session.page.locator("[data-testid='typing-animation'], .result-thinking, .animate-pulse").first().isVisible().catch(() => false),
-                session.page.locator("button[aria-label*='Stop'], button:has-text('Stop')").first().isVisible().catch(() => false)
-              ]);
-              const recheckAnswers = session.page.locator(chatgptSelectors.answerContainerCandidates.join(", "));
-              const recheckCount = await recheckAnswers.count().catch(() => 0);
-              const recheckText = recheckCount > 0
-                ? normalizeAnswerText(await recheckAnswers.nth(recheckCount - 1).innerText().catch(() => ""))
-                : "";
-              if (recheckText === previousText) {
-                stableIterations += 1;
-              } else {
-                previousText = recheckText;
-                stableIterations = 0;
-              }
-              if (!stillTyping && !stillStreaming && stableIterations >= 2) {
-                return;
-              }
-            }
+        if (loopCount % 6 === 1) {
+          const bodyText = await session.page.locator("body").innerText().catch(() => "");
+          if (bodyText.includes("登录以获取基于已保存聊天的回答") || bodyText.includes("免费注册")) {
+            throw new Error("ChatGPT requires login before it can return an answer");
           }
         }
-        return;
-      }
 
-      await sleep(300);
+        const latestText = await this.readLatestAnswerText(ctx);
+        if (latestText && latestText !== baselineText) {
+          break;
+        }
+        await sleep(300);
+      }
     }
 
-    throw new Error("Timed out while waiting for ChatGPT answer completion");
+    const remainingMs = Math.max(5000, deadline - Date.now());
+    await waitForStreamToSettle({
+      readText: () => this.readLatestAnswerText(ctx),
+      isGenerating: () => this.isStillGenerating(ctx),
+      maxWaitMs: remainingMs,
+      pollIntervalMs: 350,
+      requiredStableReads: 6,
+      finalSettleMs: 700
+    });
+  }
+
+  private async readLatestAnswerText(ctx: ProviderContext): Promise<string> {
+    const session = this.getSession(ctx);
+    const answers = session.page.locator(chatgptSelectors.answerContainerCandidates.join(", "));
+    const count = await answers.count().catch(() => 0);
+    if (count === 0) {
+      return "";
+    }
+    return normalizeAnswerText(await answers.nth(count - 1).innerText().catch(() => ""));
+  }
+
+  private async isStillGenerating(ctx: ProviderContext): Promise<boolean> {
+    const session = this.getSession(ctx);
+    // 并发获取 DOM 状态，减少 IPC
+    const [isTypingIndicatorVisible, isStreaming] = await Promise.all([
+      session.page.locator("[data-testid='typing-animation'], .result-thinking, .animate-pulse").first().isVisible().catch(() => false),
+      session.page.locator("button[aria-label*='Stop'], button:has-text('Stop')").first().isVisible().catch(() => false)
+    ]);
+    return isStreaming || isTypingIndicatorVisible;
   }
 
   async extractAnswer(ctx: ProviderContext, prompt: string) {

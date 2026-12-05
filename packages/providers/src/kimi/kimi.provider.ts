@@ -4,20 +4,20 @@ import { createId, nowIso, type ProviderAnswer } from "@multi-ai/shared";
 import type { ProviderContext } from "../base/ProviderContext.js";
 import { normalizeAnswerText } from "../shared/extraction.js";
 import { sleep } from "../shared/timing.js";
+import { waitForStreamToSettle } from "../shared/answerStream.js";
 import { kimiSelectors } from "./selectors.js";
 
 export class KimiProvider extends AbstractProviderAdapter {
+  // 收紧：只保留会命中助手回答区域的容器，
+  // 避免命中推荐 / 历史 / 工具栏导致取到短文本。
   private readonly preferredAnswerSelectors = [
     ".segment.segment-assistant .markdown",
     ".segment.segment-assistant .markdown-container",
     ".chat-content-item-assistant .markdown",
     ".chat-content-item-assistant .segment-content",
-    ".chat-content-item-assistant",
-    ".segment.segment-assistant"
+    ".segment.segment-assistant",
+    ".chat-content-item-assistant"
   ];
-
-  private readonly quietPeriodMs = 800;    // 原 6000ms → 2000ms → 800ms
-  private readonly finalDomSettleMs = 200;  // 原 1000ms → 500ms → 200ms
 
   constructor() {
     super("kimi", "Kimi", "https://www.kimi.com/", "https://www.kimi.com/");
@@ -30,89 +30,49 @@ export class KimiProvider extends AbstractProviderAdapter {
   async waitForAnswerComplete(ctx: ProviderContext): Promise<void> {
     const session = this.getSession(ctx);
     const deadline = Date.now() + ctx.timeoutMs;
-    let previousText = "";
-    let lastChangeAt = Date.now();
+
+    const baselineText = await this.readLatestAnswerText(ctx);
     let loopCount = 0;
 
-    while (Date.now() < deadline) {
-      loopCount += 1;
+    // 第一阶段：等「新答案真正开始出现」（搜索/思考前置语之后才会出现正文）。
+    // 旧实现把"正在搜索网页/正在思考"一直当成 isStillGenerating=true，导致基线
+    // 判定错乱、等到正文才开始计时。这里改为：只要正文区文本相对基线变化，
+    // 就认为新答案已开始，进入 waitForStreamToSettle。
+    // baselineText 为空时（首次对话）直接进入稳定等待阶段。
+    if (baselineText) {
+      while (Date.now() < deadline) {
+        loopCount += 1;
 
-      // login 检查改为低频（每 8 次一次）
-      if (loopCount % 8 === 1) {
-        const loginPrompt = await firstAttachedLocator(
-          session.page,
-          kimiSelectors.loggedOutMarkers ?? [],
-          300
-        );
+        if (loopCount % 8 === 1) {
+          const loginPrompt = await firstAttachedLocator(
+            session.page,
+            kimiSelectors.loggedOutMarkers ?? [],
+            300
+          );
 
-        if (loginPrompt) {
-          throw new Error("Kimi requires login before it can return an answer");
-        }
-      }
-
-      const latestText = await this.readLatestAnswerText(ctx);
-      if (!latestText) {
-        await sleep(200);
-        continue;
-      }
-
-      if (await this.isStillGenerating(ctx)) {
-        lastChangeAt = Date.now();
-        await sleep(200);
-        continue;
-      }
-
-      if (latestText !== previousText) {
-        previousText = latestText;
-        lastChangeAt = Date.now();
-      }
-
-      // 文本已稳定但内容不充实（可能是搜索/思考前置语），继续等待
-      if (
-        Date.now() - lastChangeAt >= this.quietPeriodMs &&
-        this.isToolOnlyText(latestText)
-      ) {
-        // 只在剩余时间充足时才继续等待更充实的答案
-        if (Date.now() < deadline - 8000) {
-          await sleep(500);
-          continue;
-        }
-        // 时间不多了，接受当前文本
-      }
-
-      if (Date.now() - lastChangeAt >= this.quietPeriodMs) {
-        await sleep(this.finalDomSettleMs);
-        // ---- 完成后二次读取：等待额外 500ms 后重新获取答案 ----
-        await sleep(500);
-        const recheckText = await this.readLatestAnswerText(ctx);
-        if (recheckText && recheckText !== previousText) {
-          previousText = recheckText;
-          lastChangeAt = Date.now();
-          // 继续等待直到再次稳定
-          while (Date.now() < deadline) {
-            await sleep(200);
-            const nextText = await this.readLatestAnswerText(ctx);
-            if (nextText !== previousText) {
-              previousText = nextText;
-              lastChangeAt = Date.now();
-            }
-            if (await this.isStillGenerating(ctx)) {
-              await sleep(200);
-              continue;
-            }
-            if (Date.now() - lastChangeAt >= this.quietPeriodMs) {
-              await sleep(this.finalDomSettleMs);
-              return;
-            }
+          if (loginPrompt) {
+            throw new Error("Kimi requires login before it can return an answer");
           }
         }
-        return;
-      }
 
-      await sleep(200);
+        const latestText = await this.readLatestAnswerText(ctx);
+        if (latestText && !this.isToolOnlyText(latestText) && latestText !== baselineText) {
+          break;
+        }
+
+        await sleep(250);
+      }
     }
 
-    throw new Error("Timed out while waiting for Kimi answer completion");
+    const remainingMs = Math.max(5000, deadline - Date.now());
+    await waitForStreamToSettle({
+      readText: () => this.readLatestAnswerText(ctx),
+      isGenerating: () => this.isStillGenerating(ctx),
+      maxWaitMs: remainingMs,
+      pollIntervalMs: 350,
+      requiredStableReads: 6,
+      finalSettleMs: 700
+    });
   }
 
   async extractAnswer(ctx: ProviderContext, prompt: string): Promise<ProviderAnswer> {
@@ -197,6 +157,15 @@ export class KimiProvider extends AbstractProviderAdapter {
     return "";
   }
 
+  /**
+   * 判断 Kimi 是否仍在生成回答。
+   *
+   * 注意：只把「Stop 按钮 / running-text 等明确的生成中指示器」当作"还在生成"，
+   * 不再把 body 里出现"正在搜索网页/正在思考"文本当成 isGenerating=true。
+   * 旧版那样做会让搜索阶段（可能持续数秒）一直 reset 稳定计数，等正文出现后
+   * 又因为 quietPeriod 太短提前判定完成 —— 这是 Kimi 答案被截断的主因。
+   * 搜索/思考阶段由 isToolOnlyText 单独识别并跳过。
+   */
   private async isStillGenerating(ctx: ProviderContext): Promise<boolean> {
     const session = this.getSession(ctx);
     const generatingSelectors = [
@@ -206,22 +175,12 @@ export class KimiProvider extends AbstractProviderAdapter {
       ".toolcall-container .running-text"
     ];
 
-    // 并行查询，避免 N 次串行 IPC
-    const [selectorResults, bodyText] = await Promise.all([
-      Promise.all(
-        generatingSelectors.map((sel) =>
-          session.page.locator(sel).first().isVisible().catch(() => false)
-        )
-      ),
-      session.page.locator("body").innerText().catch(() => "")
-    ]);
-
-    if (selectorResults.some(Boolean)) return true;
-    return (
-      bodyText.includes("正在搜索网页") ||
-      bodyText.includes("正在思考") ||
-      bodyText.includes("正在生成")
+    const selectorResults = await Promise.all(
+      generatingSelectors.map((sel) =>
+        session.page.locator(sel).first().isVisible().catch(() => false)
+      )
     );
+    return selectorResults.some(Boolean);
   }
 
   private isToolOnlyText(text: string): boolean {

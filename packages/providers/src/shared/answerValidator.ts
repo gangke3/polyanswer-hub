@@ -29,20 +29,25 @@ const TRUNCATION_MARKERS = [
 ];
 
 /**
- * 句子中途截断标记：答案以这些字符/词结尾，说明句子不完整
+ * 句子中途截断标记：答案**以这些词结尾且其后无任何字符**时，说明引导句之后内容缺失。
+ *
+ * 注意：只保留「明确引导但后接为空」的标记（例如：/包括：/如下：）。
+ * 早期版本把 "," "，" "、" "；" "1." "2." 等也列进来，会把正常的枚举 / 列表 / 多段回答
+ * 误判为截断，触发无谓的页面刷新重试，反而洗掉正在生成的完整答案，已移除。
  */
 const MID_SENTENCE_END_MARKERS = [
-  "例如：", "比如：", "如：", "例如:", "比如:", "如:",
-  "包括：", "包括:", "包含：", "包含:", 
-  "如下：", "如下:", "以下：", "以下:", 
-  "有：", "有:", "是：", "是:",
-  "和", "或", "以及", "与",
-  "但是", "然而", "不过", "而且", "并且",
-  "因为", "所以", "因此", "如果", "那么",
-  "首先", "其次", "最后", "另外", "此外",
-  "总结", "总之", "综上",
-  "第", "1.", "2.", "3.", "4.", "5.",
-  ",", "，", "、", "；", "：", ":", "—"
+  "\u4f8b\u5982\uff1a", "\u4f8b\u5982:",
+  "\u6bd4\u5982\uff1a", "\u6bd4\u5982:",
+  "\u5982\uff1a", "\u5982:",
+  "\u5305\u62ec\uff1a", "\u5305\u62ec:",
+  "\u5305\u542b\uff1a", "\u5305\u542b:",
+  "\u5982\u4e0b\uff1a", "\u5982\u4e0b:",
+  "\u4ee5\u4e0b\uff1a", "\u4ee5\u4e0b:",
+  // 英文等价
+  "for example:",
+  "such as:",
+  "including:",
+  "as follows:"
 ];
 
 /**
@@ -60,9 +65,13 @@ export function isUiOnlyText(text: string): boolean {
  * 检测答案是否明显不完整（截断）。
  *
  * 触发条件：
- *  1. 答案文本过短（< 80 字符）
- *  2. 包含"继续生成"等截断标记
- *  3. 以逗号、冒号、"例如"等标记结尾，明显句子未完成
+ *  1. 答案文本过短（< 40 字符）—— 从 80 下调到 40，避免误伤短小但完整的回答；
+ *     真正空 / 几乎空的答案才会被判定为不完整。
+ *  2. 包含"继续生成"等截断标记。
+ *  3. 以「例如：/包括：/如下：」等引导词结尾，明显是引导句之后内容缺失。
+ *
+ * 注意：此函数用于 ProviderWorker 决定是否刷新重试，**判定为 true 会 reload 整个页面**。
+ * 因此宁可放过（接受稍短的答案），不可误杀（把正常长回答判定为截断后刷新掉）。
  */
 export function isAnswerIncomplete(text: string): boolean {
   const normalized = normalizeAnswerText(text);
@@ -71,8 +80,8 @@ export function isAnswerIncomplete(text: string): boolean {
     return true;
   }
 
-  // 内容过短（从 20 提升到 80，因为真正的答案至少几十个字）
-  if (normalized.length < 80) {
+  // 内容过短：低于 40 字符通常意味着抓到的是 UI 残留 / 引导语而非真正答案
+  if (normalized.length < 40) {
     return true;
   }
 
@@ -81,9 +90,9 @@ export function isAnswerIncomplete(text: string): boolean {
     return true;
   }
 
-  // 检测句子中途截断：结尾字符暗示内容未完
+  // 检测引导句之后无内容（必须以标记结尾，其后无任何字符）
   const trimmed = normalized.trimEnd();
-  if (MID_SENTENCE_END_MARKERS.some((marker) => trimmed.endsWith(marker))) {
+  if (MID_SENTENCE_END_MARKERS.some((marker) => trimmed.toLowerCase().endsWith(marker))) {
     return true;
   }
 
